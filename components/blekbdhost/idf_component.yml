@@ -1,0 +1,35 @@
+version: "0.5.2-fork1"
+description: "Connect external BLE HID keyboards to ESP32. Non-blocking BLE Central/Host library for ESP-IDF and Arduino."
+url: "https://blekbdhost.tinyalg.com"
+repository: "https://github.com/tinyalg/BleKbdHost.git"
+documentation: "https://blekbdhost.tinyalg.com"
+issues: "https://github.com/tinyalg/BleKbdHost/issues"
+license: "BSD-3-Clause"
+
+targets:
+  - esp32
+  - esp32s3
+  - esp32c3
+  - esp32c6
+  - esp32h2
+
+dependencies:
+  idf: ">=5.0"
+  h2zero/esp-nimble-cpp: "^2.5.2"
+
+files:
+  exclude:
+    - "**/*"
+  include:
+    - "CMakeLists.txt"
+    - "idf_component.yml"
+    - "LICENSE"
+    - "README.md"
+    - "src/**/*"
+    - "sdkconfig.defaults"
+    - "main/**/*"
+
+examples:
+  - path: idf_examples/idf_quickstart
+  - path: idf_examples/idf_shared_stack
+

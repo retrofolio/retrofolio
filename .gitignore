@@ -1,0 +1,103 @@
+# ── 构建产物 ──
+build/
+build_*/
+*.log
+
+# ── 编译 / 烧录日志 ──
+build_log_*.txt
+flash_log_*.txt
+*_log_*.txt
+LOG_*.TXT
+_LOG_D*.TXT
+
+# ── 固件与词库归档（体积大，单独保管）──
+backup/
+*.bin
+
+# ── IDF 托管组件（可由 dependencies.lock 复原）──
+managed_components/
+
+# ── 第三方预编译静态库（二进制，非本项目源码）──
+components/*/lib/
+
+# ── 可再生成的资源中间产物 ──
+tools/fonts_out/
+tools/dict_out/
+tools/board/
+
+# ── 生成期依赖与上游词表原始数据 ──
+# 按 NOTICE.md / tools/thirdparty/README.md 里的仓库地址与 commit 自行获取
+tools/.deps/
+tools/thirdparty/rime-ice/
+tools/thirdparty/wanxiang/
+tools/thirdparty/parsed/
+tools/thirdparty/subtlex/
+
+# ── 离线词典原始数据（体积大，按 docs 说明自行下载）──
+tools/dict_data/
+tools/ols/
+
+# ── 历史源码打包与压缩包 ──
+docs/*.zip
+*.zip
+*.bz2
+*.pbm
+
+# ── 商业字体源文件：不可分发 ──
+# 方正像素 24/16 为商业字体，仅作早期点阵对照；内置字库已改用思源（OFL 1.1）。
+tools/fonts/fzx_*.ttf
+
+# ── 备份与中间文件 ──
+*.bak
+*.bak[0-9]*
+*.orig
+*.rej
+tests/host/.build/
+
+# ── 旧 git 历史备份 ──
+.git.old/
+
+# ── 编辑器 / 系统 ──
+.vscode/
+.DS_Store
+Thumbs.db
+# ===== 本地开发日志与调试输出（含设备地址，不公开）=====
+PLAN.md
+dict_*.txt
+ota*.txt
+size_*.txt
+*_diag.txt
+*_serial.txt
+serial_*.txt
+tools/words_diff.txt
+
+# 根目录旧副本（构建只用 components/blekbdhost）
+/blekbdhost/
+
+# ===== 备份文件 =====
+*.bak*
+*.orig
+*~
+
+# ===== 构建产物 =====
+tests/host/.build/
+/build_*.bat
+/reconf_*.bat
+/rebuild*.bat
+
+# ===== 本机 sdkconfig（仓库只保留 sdkconfig.defaults）=====
+/sdkconfig
+/sdkconfig.old
+
+# ===== 现场实拍与调试图片（含手部/供应商信息，且非项目必要文件）=====
+/docs/photos/
+/tools/fonts_preview.png
+/tools/diag_compare.png
+/tools/tarot_back_src.png
+/tools/tarot_back_user.png
+
+# ===== 开机动画设计预览（均由 tools/*.py 生成，非生成链输入）=====
+/assets/boot_anim/
+
+# 调试输出残留
+*.err

@@ -1,0 +1,12 @@
+## IDF Component Manager Manifest File
+dependencies:
+  idf: ">=5.0"
+  usb_host_hid: "^1.0.1"
+  qrcode: "^0.2.0"
+  h2zero/esp-nimble-cpp:
+    version: "^2.5.2"
+  ## D336 USB 文件传输：TinyUSB MSC，把 TF 卡整卡当 U 盘暴露给电脑。
+  ## 版本与 pico 工程（F:\pico-project）保持一致，API（tinyusb_msc_new_storage_sdmmc /
+  ## TINYUSB_DEFAULT_CONFIG）在 2.x 才有。
+  espressif/esp_tinyusb:
+    version: "^2.0.1~1"

@@ -1,0 +1,86 @@
+# ── 目标芯片：ESP32-S3 (N16R8) ─────────────────────────────────────────────
+CONFIG_IDF_TARGET="esp32s3"
+
+# ── Flash / PSRAM：16MB Flash + 8MB Octal PSRAM ──────────────────────────────
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_120M=y
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
+# 注：SPIRAM_TRY_ALLOCATE_WIFI_LWIP 实测在本机反而恶化内部 DMA 水位（DMA 21.9→5.7KB），保持关闭。
+# 允许大静态数组（文稿库）链接到 PSRAM bss 段，避免占用内部 DRAM。
+CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
+
+# ── mbedTLS：SSL 上下文 + RX/TX record 缓冲走 PSRAM（#260）───────────────────
+# 内部 RAM 余量小（最大连续块约 30KB），默认 Internal alloc 下 16K RX + 4K TX +
+# 上下文分配不下，握手前 mbedtls_ssl_setup 报 -0x7F00 ALLOC_FAILED；挪到 PSRAM。
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+
+# ── 分区表：自定义，app 分区 3MB（中文/词库只读数据） ───────────────────────
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# ── 控制台：T-Energy 无 CH340 桥，走内置 USB-Serial-JTAG（native 19/20，CDC 串口） ──
+CONFIG_ESP_CONSOLE_UART_DEFAULT=n
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_USJ_ENABLE_USB_SERIAL_JTAG=y
+
+# ── 主频 ────────────────────────────────────────────────────────────────────
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+
+# ── 主任务栈：编辑器码位缓冲较大，静态化后仍给渲染/调用链留足余量 ──────────────
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
+# ── BLE（蓝牙键盘 HID Host；ESP32-S3 仅支持 BLE，不启用经典蓝牙） ──────────
+CONFIG_BT_ENABLED=y
+CONFIG_BT_BLUEDROID_ENABLED=y
+CONFIG_BT_CLASSIC_ENABLED=n
+CONFIG_BT_BLE_ENABLED=y
+CONFIG_BT_BLE_42_FEATURES_SUPPORTED=y
+# 单键盘场景：把多连接/多绑定/多活动实例等冗余档位压到最低，腾出内部 DMA RAM，
+# 避免建连阶段 controller/L2CAP 缓冲分配失败（日志 "BLE_INIT: Malloc failed"）。
+CONFIG_BT_ACL_CONNECTIONS=1
+CONFIG_BT_MULTI_CONNECTION_ENBALE=n
+CONFIG_BT_SMP_MAX_BONDS=1
+CONFIG_BT_CTRL_BLE_MAX_ACT=2
+CONFIG_BT_GATTC_MAX_CACHE_CHAR=16
+CONFIG_BT_GATTC_NOTIF_REG_MAX=5
+CONFIG_BT_GATT_MAX_SR_PROFILES=2
+CONFIG_BT_GATT_MAX_SR_ATTRIBUTES=40
+CONFIG_BT_GATTC_CONNECT_RETRY_COUNT=1
+# host 层缓冲优先走 PSRAM；BT 环境结构动态分配，减少静态占用的内部 DMA RAM。
+# 注意：controller 链路层缓冲仍只能走内部 RAM，这两项只把 host/环境挪走，给链路层腾位。
+CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST=y
+CONFIG_BT_BLE_DYNAMIC_ENV_MEMORY=y
+
+# ── USB Host（有线键盘 HID）─────────────────────────────────────────────────
+CONFIG_USB_HOST_HUBS_SUPPORTED=y
+
+# ── D336 USB 文件传输（TinyUSB MSC，设备态）────────────────────────────────
+# 把 TF 卡整卡当 U 盘交给电脑。MSC 与 USB-Serial-JTAG 共用一路 FSLS PHY，
+# 只在"USB文件传输"页里临时切换，退出时 restore_usj_phy() 还回去。
+CONFIG_TINYUSB_MSC_ENABLED=y
+CONFIG_TINYUSB_MSC_BUFSIZE=512
+
+# ── 次级 console 不用 ───────────────────────────────────────────────────────
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+# USB Host 组件配置保留；T-Energy 上代码层 USB_HOST_ENABLE=0 不安装 Host 栈，
+# 19/20 PHY 让给 USJ console。旧板 USB_HOST_ENABLE=1 时 Host 正常占用 PHY。
+
+# ── 内置网页服务：浏览器自动携带的请求头偏长（UA / Sec-Ch-Ua / Sec-Fetch / Accept-Language 等），
+#    默认 512 字节会被顶到 431 Header fields are too long；放宽到 2048（scratch 缓冲仅单份，内存代价小）。
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=2048
+
+# ── FAT 长文件名：改成堆模式（FF_USE_LFN=2） ─────────────────────────────────
+# 旧配置 CONFIG_FATFS_LFN_NONE=y 只认 8.3，导致 doc_<id>.txt.tmp（13 字符）建不出名、
+# dict.bak.bin（12 字符）从未生成；改为 LFN_HEAP 后长名可用（每次操作临时占堆）。
+CONFIG_FATFS_LFN_HEAP=y
+
+# 中文/长文件名：LFN 存的是 UTF-16，API 编码必须切 UTF-8，否则取不到可映射名会退回 8.3 短名（~1.EPU）
+CONFIG_FATFS_API_ENCODING_UTF_8=y
+# D364：CODEPAGE 936 → 437。LFN 名字走 UTF-16，936 的 OEM 表只在 8.3 短名
+# 派生时才被 ff_convert 用到；我们从不依赖中文短名，切 437 后 ffunicode.c
+# 不再带 oem2uni/uni2oem 两张 87KB 的表，flash 直接省 174KB。
+CONFIG_FATFS_CODEPAGE=437

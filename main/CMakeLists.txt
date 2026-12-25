@@ -1,0 +1,6 @@
+idf_component_register(
+    SRCS "main.c" "display.c" "editor.c" "render.c" "font_provider.c" "hid_kb.c" "key_btn.c" "sd_card.c" "usb_msc.c" "battery.c" "ble_kb.cpp" "ui.c" "ime.c" "dict_flash.c" "dict_sd.c" "ime_history.c" "ime_adopt.c" "i18n.c" "doc_store.c" "qr_view.c" "wifi_ap.c" "wifi_sta.c" "time_sync.c" "settings_store.c" "oled_view.c" "oled_game.c" "mic_capture.c" "asr_client.c" "voice_session.c" "upload_progress.c" "feedback.c" "diag_log.c" "ota_local.c" "app_tarot.c" "tarot_cards.c" "tarot_meaning.c" "rng.c" "llm_client.c" "weather.c" "gz_inflate.c" "oled_fx.c" "app_todo.c" "todo_parse.c" "app_dict.c" "app_book.c" "app_epub.c" "app_game.c" "app_ink.c" "app_adv.c" "app_ms.c" "app_yz.c" "app_yz_over.c" "app_ink_over.c" "app_adv_over.c" "oled_gfx12.c" "font_g12.c" "game_cover.c" "nvs_async.c" "wallpaper.c" "xz_ws.c" "xz_opus.c" "xz_client.c"
+    INCLUDE_DIRS "."
+    REQUIRES epd5in79 oled1322 esp_timer usb espressif__usb_host_hid nvs_flash spiffs espressif__qrcode esp_wifi esp_coex esp_http_server esp_netif esp_event lwip sdmmc esp_driver_sdspi fatfs vfs esp_adc esp_driver_i2s blekbdhost bt esp_http_client json mbedtls esp-tls app_update bootloader_support esp_partition esp_audio_codec
+    PRIV_REQUIRES espressif__esp_tinyusb espressif__qrcode espressif__usb_host_hid h2zero__esp-nimble-cpp
+)

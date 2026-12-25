@@ -1,0 +1,10 @@
+# Name,   Type, SubType, Offset,   Size,     Flags
+# 16MB Flash：双 OTA 槽各 0x3F0000 = 3.94MB（D538 把 ota_0 起点从 0x100000 前移到 0x20000，
+# 吃掉 bootloader 之后 0x10000..0x100000 的 896KB 空洞，代码余量从 105KB 提到 551KB）。
+# ota_data 0x800000 与 storage 0x802000 起点不动，SPIFFS 里的文稿正文不受影响。
+nvs,      data, nvs,      0x9000,   0x6000,
+phy_init, data, phy,      0xf000,   0x1000,
+ota_0,    app,  ota_0,    0x20000,  0x3F0000,
+ota_1,    app,  ota_1,    0x410000, 0x3F0000,
+ota_data, data, ota,       0x800000, 0x2000,
+storage,  data, spiffs,   0x802000, 0x7FE000,

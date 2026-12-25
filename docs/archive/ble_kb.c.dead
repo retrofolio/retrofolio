@@ -1,0 +1,1197 @@
+/**
+ * @file ble_kb.c
+ * @brief BLE 蓝牙键盘 HID Host 实现（移植自 IDF esp_hid_host 示例）。
+ *
+ * 仅走 BLE（ESP32-S3 无经典蓝牙）。栈在 ble_kb_start 初始化；扫描由上层触发，
+ * 结果缓存为设备列表供设置页蓝牙二级页渲染，选中后 ble_kb_connect() 连接。
+ * 输入报告复用 hid_kb 的键码翻译，事件并入上层同一队列。
+ */
+#include <string.h>
+#include "esp_log.h"
+#include "esp_err.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/idf_additions.h"
+#include "nvs_flash.h"
+#include "nvs.h"
+
+#include "feedback.h"
+#include "esp_hidh.h"
+#include "esp_hid_gap.h"
+#include "esp_gattc_api.h"
+#include "esp_heap_caps.h"
+
+#include "hid_kb.h"
+#include "ble_kb.h"
+#include "weather.h"
+#include "llm_client.h"
+#include "diag_log.h"
+#include "esp_coexist.h"
+#include "nvs_async.h"
+
+static const char *TAG = "ble_kb";
+
+/* 任务栈放 PSRAM：内部 DMA RAM 被 fb/WiFi/BLE controller 吃满后，连续内部块只剩 2–3KB，
+   分不出 6KB 扫描栈；guard/scan 不在中断/关 cache 路径访问栈，可放 PSRAM。 */
+#define BLE_TASK_STACK_CAPS (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+
+static QueueHandle_t s_queue = NULL;
+
+/* 上一次报告里的键码，用于只把“新按下”的键交付上层（与 USB 路径一致）。 */
+#define BLE_KEY_MAX 6
+static uint8_t s_prev_keys[BLE_KEY_MAX] = {0};
+
+/* ── 设备列表缓存（UI 线程读，扫描任务写） ─────────────────────────────────── */
+
+static ble_dev_t   s_devs[BLE_DEV_MAX];
+static int         s_dev_n = 0;
+static SemaphoreHandle_t s_mutex = NULL;
+static volatile ble_kb_state_t s_state = BLE_KB_IDLE;
+static char        s_conn_name[32] = {0};
+static uint8_t     s_conn_bda[6] = {0};
+static esp_hidh_dev_t *s_cur_dev = NULL;
+static volatile bool s_scan_running = false;
+static volatile bool s_auto_pending = false;   // 开机自动模式：扫描完成后自动匹配已保存设备连接
+
+/* 连接中起始时刻（tick），用于 CONNECTING 超时兜底，避免对端不可达时永久卡在连接态。 */
+static TickType_t s_connect_start = 0;
+/* 本次连接建立的时刻：断连时打印"链路活了多久"，用来区分"连上立刻掉"和"用一会儿才掉"。 */
+static TickType_t s_open_tick = 0;
+/* D296：用户手动扫描期间挂起后台自动回连；以及断连后快速重试的次数上限。 */
+static volatile bool s_user_hold = false;
+static TickType_t    s_user_hold_tick = 0;
+static int           s_fast_retry = 0;
+/* D299 失败退避：连续"连上→被断"时按 1/2/4/8/16/32s 退避，避免无限硬连。 */
+static int           s_fail_count = 0;
+static TickType_t    s_last_fail_tick = 0;
+/* 断连后的"唤醒监听窗"：键盘被按醒时只广播很短一瞬，守护任务 3s 扫 + 1s 歇
+   有 1/4 时间在歇着，很容易整段错过。窗内改成扫完立刻再来一轮（≈满占空比）。 */
+static TickType_t    s_wake_watch_until = 0;
+#define WAKE_WATCH_MS     60000
+#define USER_HOLD_MAX_MS  45000
+#define FAST_RETRY_MAX    3
+
+/* D300：已配对设备"唤醒广播"快通道。
+   已绑定键盘被按醒后发的是定向广播（ADV_DIRECT_IND）：没有名字、没有 UUID、
+   没有 appearance，会被 esp_hid_gap 的 HID 过滤器整条丢掉 → 扫描列表里永远没有它，
+   我们也就永远不会发起连接。用户看到的就是"键盘自己说已连上、设备列表里却没有、
+   扫描也扫不到，只有在键盘上重新配对才能被扫到"。
+   所以这里是旁路：只要广播里出现的是已保存设备的地址/名字，立刻记一下并踢醒守护任务直连。 */
+static volatile TickType_t s_wake_hint_tick = 0;
+static volatile int        s_wake_hint_idx  = -1;
+static SemaphoreHandle_t   s_wake_sem = NULL;
+#define WAKE_HINT_TTL_MS  6000
+
+/* 待连接目标：connect 时记录，OPEN 成功后据此入库已保存列表。 */
+static uint8_t     s_pend_bda[6] = {0};
+static uint8_t     s_pend_addr_type = 0;
+static uint16_t    s_pend_appearance = 0;
+static char        s_pend_name[32] = {0};
+
+/* 切换连接标志：已连着旧设备时先断开，等协议栈回收干净后再开新目标。 */
+static volatile bool s_pending_switch = false;
+
+/* 手动连接目标（从"已保存"里点连接）：键盘会轮换广播地址，绑定时记下的旧地址
+   直连必然失败，还要白等 8 秒超时。所以选已保存设备时先看本次扫描缓存里有没有
+   同址/同名的实时记录——有就用实时地址直接连，没有就先扫一轮按名字认回来再连。 */
+static uint8_t     s_tgt_bda[6] = {0};
+static uint8_t     s_tgt_addr_type = 0;
+static uint16_t    s_tgt_appearance = 0;
+static char        s_tgt_name[32] = {0};
+static volatile bool s_tgt_wait_scan = false;
+
+/* 用户点了"扫描"（区别于守护任务的后台扫描）：界面只在为真时显示"扫描中…"，
+   否则未连接时每 4 秒一轮的后台扫描会让那一行一直闪"扫描中"。 */
+static volatile bool s_user_scan = false;
+/* D298：持续扫描开关。手动点「扫描」后一直扫到用户选中设备或退出蓝牙页。 */
+static volatile bool s_scan_loop = false;
+/* 扫描结果"代数"：每发现一台新设备 +1。上屏只在代数变化时重绘，
+   不用定时刷（E-INK 一次局刷 ~690ms，定时刷会把设置页刷成幻灯片）。 */
+static volatile uint32_t s_dev_gen = 0;
+
+/* ── 已保存（已配对）设备列表，NVS 持久化 ──────────────────────────────────── */
+
+static ble_dev_t   s_saved[BT_SAVED_MAX];
+static int         s_saved_n = 0;
+
+#define NVS_NS   "btkb"
+#define NVS_KEY  "saved"
+
+typedef struct {
+    uint8_t count;
+    ble_dev_t e[BT_SAVED_MAX];
+} saved_blob_t;
+
+#define SCAN_SECONDS 3
+/* CONNECTING 超时：超过此时长未收到 OPEN/CLOSE 回调，复位空闲交由守护任务重扫。 */
+#define CONNECT_TIMEOUT_MS  8000
+
+static void lock(void)   { if (s_mutex) xSemaphoreTake(s_mutex, portMAX_DELAY); }
+static void unlock(void) { if (s_mutex) xSemaphoreGive(s_mutex); }
+
+static bool bda_eq(const uint8_t *a, const uint8_t *b)
+{
+    return memcmp(a, b, 6) == 0;
+}
+
+/* 诊断：把 6 字节地址格式化成冒号串（小写）。 */
+static void bda_str(const uint8_t *bda, char *out, size_t n)
+{
+    snprintf(out, n, "%02x:%02x:%02x:%02x:%02x:%02x",
+             bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
+}
+
+/* 诊断：打印一台已保存设备明细。 */
+static void saved_log_one(int i, const ble_dev_t *d)
+{
+    char bs[18];
+    bda_str(d->bda, bs, sizeof(bs));
+    ESP_LOGI(TAG, "saved[%d] name='%s' bda=%s type=%d appear=0x%04x kb=%d rssi=%d",
+             i, d->name[0] ? d->name : "(empty)", bs,
+             d->addr_type, d->appearance, d->is_keyboard, d->rssi);
+}
+
+/* 进入连接态并记录起始时刻，供连接超时兜底判断。 */
+static void mark_connecting(void)
+{
+    s_state = BLE_KB_CONNECTING;
+    s_connect_start = xTaskGetTickCount();
+}
+
+/* 诊断：打印内部 RAM（含 DMA）水位。BLE controller / L2CAP 缓冲只能走内部 RAM，
+ * 一旦这里临界，建连阶段就会 "BLE_INIT: Malloc failed"。 */
+static void log_internal_heap(const char *where)
+{
+    size_t free_int = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    size_t free_dma = heap_caps_get_free_size(MALLOC_CAP_DMA);
+    size_t largest  = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    ESP_LOGI(TAG, "heap[%s] internal free=%u DMA free=%u largest=%u",
+             where, (unsigned)free_int, (unsigned)free_dma, (unsigned)largest);
+}
+
+/* 统一收口 open：open 是同步阻塞的，失败返回 NULL 且不发 OPEN_EVENT，
+ * 必须在这里立即复位软件状态，不能留在 CONNECTING 空等 8s 超时。 */
+static esp_hidh_dev_t *do_open(uint8_t *bda, uint8_t addr_type, const char *what)
+{
+    log_internal_heap("before open");
+    esp_hidh_dev_t *dev = esp_hidh_dev_open(bda, ESP_HID_TRANSPORT_BLE, addr_type);
+    if (dev == NULL) {
+        ESP_LOGE(TAG, "%s open returned NULL (no dev), reset to idle", what);
+        log_internal_heap("after open fail");
+        s_connect_start = 0;
+        s_cur_dev = NULL;
+        s_state = BLE_KB_IDLE;
+    }
+    return dev;
+}
+
+/* 旧连接断开后，留给协议栈/controller 回收链路与设备内存的等待时间（ms）。 */
+#define SWITCH_SETTLE_MS  300
+
+/* 切换一次性任务：等旧设备释放干净，再连接排队中的新目标。 */
+static void switch_task(void *arg)
+{
+    vTaskDelay(pdMS_TO_TICKS(SWITCH_SETTLE_MS));
+    s_pending_switch = false;
+    ESP_LOGI(TAG, "switch: opening pending target");
+    do_open(s_pend_bda, s_pend_addr_type, "switch");
+    vTaskDeleteWithCaps(NULL);
+}
+
+/* 连接到已填好的 s_pend_* 目标；若当前连着旧设备，先断开并排队等待释放后再连。 */
+/* 已保存列表（定义在后面）：open_pending_target 里要用，先声明。 */
+static void saved_add(const uint8_t *bda, const char *name, uint8_t addr_type, uint16_t appearance);
+static void saved_persist(void);
+static void saved_persist_later(void);
+static int  saved_find(const uint8_t *bda);
+
+static esp_err_t open_pending_target(const char *what)
+{
+    /* 正在扫描/连接中，拒绝重复触发，避免抢链路。 */
+    if (s_state == BLE_KB_CONNECTING || s_state == BLE_KB_SCANNING) {
+        ESP_LOGI(TAG, "busy (%d), ignore connect request", (int)s_state);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (s_cur_dev != NULL) {
+        ESP_LOGI(TAG, "switch: close current dev before connecting %s", what);
+        s_pending_switch = true;
+        mark_connecting();
+        esp_hidh_dev_close(s_cur_dev);
+        if (xTaskCreateWithCaps(switch_task, "ble_switch", 4096, NULL, 3, NULL,
+                                BLE_TASK_STACK_CAPS) != pdPASS) {
+            ESP_LOGE(TAG, "switch task create failed");
+            s_pending_switch = false;
+            s_state = BLE_KB_IDLE;
+        }
+        return ESP_OK;
+    }
+    mark_connecting();
+    /* D300：发起连接时就把这条设备记进"已配对"。原来只有 OPEN 成功才入库，
+       而新键盘常在 GATT 发现阶段就被对端断开（r=19），结果键盘自认为已配对、
+       我们这边列表里却什么都没有——用户看到的正是"键盘显示已连接，设备里找不到"。
+       记下来之后用户至少能在列表里删掉它（删除会连配对键一起清），不用回键盘重新配对。 */
+    if (saved_find(s_pend_bda) < 0) {
+        saved_add(s_pend_bda, s_pend_name, s_pend_addr_type, s_pend_appearance);
+        saved_persist_later();
+        ESP_LOGI(TAG, "saved: recorded on connect attempt (%s)", what);
+    } else {
+        saved_add(s_pend_bda, s_pend_name, s_pend_addr_type, s_pend_appearance);
+    }
+    do_open(s_pend_bda, s_pend_addr_type, what);
+    return ESP_OK;
+}
+
+/* 名字是否像键盘（英文小写包含 key/kb/keyboard；中文“键盘”）。 */
+static bool name_looks_keyboard(const char *name)
+{
+    if (!name) return false;
+    char buf[65];
+    int n = 0;
+    for (const char *p = name; *p && n < (int)sizeof(buf) - 1; p++, n++) {
+        buf[n] = (*p >= 'A' && *p <= 'Z') ? (*p + 32) : *p;
+    }
+    buf[n] = 0;
+    return strstr(buf, "key") || strstr(buf, "kb") || strstr(buf, "键盘");
+}
+
+/* ── 已保存列表 NVS 持久化 ────────────────────────────────────────────────── */
+
+static bool saved_dedupe(void);   /* 定义在后面：载入时也要清一次重复项 */
+
+
+static void saved_persist(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
+        ESP_LOGW(TAG, "nvs open rw failed");
+        return;
+    }
+    saved_blob_t blob;
+    memset(&blob, 0, sizeof(blob));
+    blob.count = (uint8_t)s_saved_n;
+    memcpy(blob.e, s_saved, sizeof(ble_dev_t) * s_saved_n);
+    nvs_set_blob(h, NVS_KEY, &blob, sizeof(blob));
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+/* D303：本文件的任务栈在 PSRAM，而"PSRAM 栈上跑 NVS"会踩 cache-disabled 断言直接 PANIC
+   （D302 就是这么炸的：广播旁路在守护任务里保存设备 → NVS → panic）。
+   所以持久化一律丢给主循环（内部 RAM 上下文）去写。 */
+static void saved_persist_later(void)
+{
+    if (!nvs_async_post(saved_persist)) {
+        ESP_LOGW(TAG, "nvs_async busy, saved list not persisted");
+    }
+}
+
+static void saved_load(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) return;
+    saved_blob_t blob;
+    size_t len = sizeof(blob);
+    bool dirty = false;
+    if (nvs_get_blob(h, NVS_KEY, &blob, &len) == ESP_OK && len >= sizeof(uint8_t)) {
+        s_saved_n = blob.count > BT_SAVED_MAX ? BT_SAVED_MAX : blob.count;
+        memcpy(s_saved, blob.e, sizeof(ble_dev_t) * s_saved_n);
+        ESP_LOGI(TAG, "loaded %d saved device(s)", s_saved_n);
+        for (int i = 0; i < s_saved_n; i++) saved_log_one(i, &s_saved[i]);
+        /* 老固件只按地址去重，换过广播地址的键盘会留下同名两条（都连不上）。
+           开机就清掉重复项，免得用户还得手动删。 */
+        if (saved_dedupe()) {
+            dirty = true;
+            ESP_LOGW(TAG, "saved list deduped at boot, %d left", s_saved_n);
+        }
+    }
+    nvs_close(h);
+    if (dirty) saved_persist_later();
+}
+
+static int saved_find(const uint8_t *bda)
+{
+    for (int i = 0; i < s_saved_n; i++)
+        if (bda_eq(s_saved[i].bda, bda)) return i;
+    return -1;
+}
+
+/* 按名字认设备：键盘换广播地址（RPA 轮换 / 固件升级）后会以新地址再出现一次，
+   只按地址判断就会多出一条永远连不上的重复记录。 */
+static int saved_find_name(const char *name)
+{
+    if (!name || !name[0]) return -1;
+    for (int i = 0; i < s_saved_n; i++)
+        if (s_saved[i].name[0] && strcmp(s_saved[i].name, name) == 0) return i;
+    return -1;
+}
+
+/* 已保存列表去重：同址或同名的只留一条（优先保留与当前连接一致的那条）。
+   返回是否真的删过东西，调用方据此决定要不要回写 NVS。 */
+static bool saved_dedupe(void)
+{
+    bool changed = false;
+    for (int i = 0; i < s_saved_n; i++) {
+        for (int j = i + 1; j < s_saved_n;) {
+            bool dup = bda_eq(s_saved[i].bda, s_saved[j].bda) ||
+                       (s_saved[i].name[0] && s_saved[j].name[0] &&
+                        strcmp(s_saved[i].name, s_saved[j].name) == 0);
+            if (!dup) { j++; continue; }
+            if (s_cur_dev && bda_eq(s_saved[j].bda, s_conn_bda)) {
+                s_saved[i] = s_saved[j];        /* 正在用的那条优先留 */
+            }
+            char bs[18];
+            bda_str(s_saved[j].bda, bs, sizeof(bs));
+            ESP_LOGW(TAG, "saved dedupe: drop '%s' %s", s_saved[j].name, bs);
+            for (int k = j; k < s_saved_n - 1; k++) s_saved[k] = s_saved[k + 1];
+            s_saved_n--;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+static void saved_add(const uint8_t *bda, const char *name,
+                      uint8_t addr_type, uint16_t appearance)
+{
+    lock();
+    int idx = saved_find(bda);
+    if (idx < 0) {
+        /* 地址变了但名字还是它：就地把老记录改成新地址，不再新增一条。 */
+        idx = saved_find_name(name);
+        if (idx >= 0) {
+            ESP_LOGI(TAG, "saved: address rotated for '%s', record %d updated", name, idx);
+            memcpy(s_saved[idx].bda, bda, 6);
+        }
+    }
+    if (idx >= 0) {
+        ble_dev_t *d = &s_saved[idx];
+        d->addr_type   = addr_type;
+        d->appearance  = appearance;
+        d->is_keyboard = (appearance == ESP_HID_APPEARANCE_KEYBOARD) || name_looks_keyboard(name);
+        if (name && name[0])
+            snprintf(d->name, sizeof(d->name), "%s", name);
+    } else if (s_saved_n < BT_SAVED_MAX) {
+        ble_dev_t *d = &s_saved[s_saved_n++];
+        memset(d, 0, sizeof(*d));
+        memcpy(d->bda, bda, 6);
+        d->addr_type   = addr_type;
+        d->appearance  = appearance;
+        d->is_keyboard = (appearance == ESP_HID_APPEARANCE_KEYBOARD) || name_looks_keyboard(name);
+        if (name && name[0]) snprintf(d->name, sizeof(d->name), "%s", name);
+    }
+    saved_dedupe();
+    unlock();
+    saved_persist_later();
+}
+
+/* ── 键盘输入报告解析 ────────────────────────────────────────────────────── */
+
+static void handle_keyboard_report(const uint8_t *data, int len)
+{
+    // 报告布局：无 report_id 时 [modifier, reserved, k1..k6]（8 字节）；
+    // 带 report_id 时首字节为 ID，整体右移 1 字节（9 字节）。
+    int off = (len >= 9) ? 1 : 0;
+    if (len < off + 8) {
+        ESP_LOGW(TAG, "short kb report len=%d", len);
+        hid_kb_stat_short();   /* [D569] 格式不完整的报告：这类也不会出字 */
+        return;
+    }
+    uint8_t modifier = data[off];
+    const uint8_t *keys = data + off + 2;
+
+    hid_kb_dump_report(modifier, keys, BLE_KEY_MAX);
+    hid_kb_observe_report(s_queue, modifier, keys, BLE_KEY_MAX);
+
+    /* [D569] 先记"这份报告里到底有没有主键"，全空报告就是纯释放沿。 */
+    {
+        bool all_empty = true;
+        for (int i = 0; i < BLE_KEY_MAX; i++) {
+            if (keys[i] > 0x03) { all_empty = false; break; }
+        }
+        hid_kb_stat_report(BLE_KEY_MAX, all_empty);
+    }
+
+    for (int i = 0; i < BLE_KEY_MAX; i++) {
+        if (keys[i] > 0x03) {
+            if (!memchr(s_prev_keys, keys[i], BLE_KEY_MAX)) {
+                hid_kb_dispatch_key(s_queue, modifier, keys[i]);
+            } else {
+                /* [D569] 上一份报告里已有这个键：被判为"还按着"，这一下不出字。
+                   快速连击同一字母时最容易命中——中间的释放报告被链路省掉/丢了。 */
+                hid_kb_stat_dup(keys[i]);
+            }
+        }
+    }
+    memcpy(s_prev_keys, keys, BLE_KEY_MAX);
+}
+
+/* ── esp_hidh 事件回调 ────────────────────────────────────────────────────── */
+
+static void hidh_callback(void *handler_args, esp_event_base_t base,
+                          int32_t id, void *event_data)
+{
+    esp_hidh_event_t event = (esp_hidh_event_t)id;
+    esp_hidh_event_data_t *param = (esp_hidh_event_data_t *)event_data;
+
+    switch (event) {
+    case ESP_HIDH_OPEN_EVENT:
+        if (param->open.status == ESP_OK) {
+            s_connect_start = 0;
+            s_cur_dev = param->open.dev;
+            const char *name = esp_hidh_dev_name_get(param->open.dev);
+            const uint8_t *bda = esp_hidh_dev_bda_get(param->open.dev);
+            uint8_t bda_store[6];
+            if (bda) memcpy(bda_store, bda, 6);
+            else     memcpy(bda_store, s_pend_bda, 6);
+            memcpy(s_conn_bda, bda_store, 6);
+            snprintf(s_conn_name, sizeof(s_conn_name), "%s", name ? name : "");
+            s_state = BLE_KB_CONNECTED;
+            // 入库已保存列表（名字优先实时广播名，回退 pending）
+            saved_add(bda_store, (name && name[0]) ? name : s_pend_name,
+                      s_pend_addr_type, s_pend_appearance);
+            feedback_notify(FB_CONN_BT);
+            ESP_LOGI(TAG, "BLE keyboard connected: %s", name ? name : "(unnamed)");
+            diag_crumb("bt open %s", name ? name : "?");
+            /* D293：连上后主动要一组"抗饿死"的连接参数——15~30ms 间隔、latency 0、
+               supervision timeout 5s（单位 10ms）。实测 crumb 里 Keychron 掉线是
+               reason=8（supervision timeout），也就是我们这侧有一段时间没能收到包，
+               若对端/控制器默认超时偏短（如 720ms），E-INK 一次 650ms 的整帧阻塞
+               就足以把链路判死。把超时抬到 5s，单帧阻塞就不再致命。 */
+            int prc = esp_ble_gap_set_prefer_conn_params(bda_store, 12, 24, 0, 3200);
+            ESP_LOGI(TAG, "prefer conn params (15-30ms/32s) rc=%d", prc);
+            s_open_tick = xTaskGetTickCount();
+            /* D295：键盘已连上时把共存优先级翻到蓝牙。全局默认是 PREFER_WIFI（为了 TLS 取数
+               稳定），代价是 WiFi 一有突发就把 BLE 的空口切走：打字时键盘包密还能挨过去，
+               一停手只剩空包，连续几秒收不到就 reason=8 超时掉线——这正是"停一会儿就断"。
+               键盘连着时输入优先，断开后立刻还给 WiFi。 */
+            esp_coex_preference_set(ESP_COEX_PREFER_BT);
+            s_fail_count = 0;      /* 连上了：退避清零 */
+            s_fast_retry = 0;
+            s_user_hold  = false;
+        } else {
+            s_connect_start = 0;
+            s_state = BLE_KB_DONE;
+            feedback_notify(FB_ERR);
+            ESP_LOGE(TAG, "open failed: %d", param->open.status);
+        }
+        break;
+
+    case ESP_HIDH_INPUT_EVENT: {
+        /* D303 诊断：把每条 input 报告都记一笔（前 20 条 + 之后每 20 条一条），
+           用来区分"根本没收到报告"和"收到了但 usage 不是 KEYBOARD 被我们丢掉"。 */
+        static int s_in_ev = 0;
+        if (s_in_ev < 20 || (s_in_ev % 20) == 0) {
+            uint8_t b0 = param->input.length > 0 ? param->input.data[0] : 0;
+            uint8_t b1 = param->input.length > 1 ? param->input.data[1] : 0;
+            uint8_t b2 = param->input.length > 2 ? param->input.data[2] : 0;
+            ESP_LOGI(TAG, "input ev #%d usage=%d id=%d len=%d b=%02x %02x %02x",
+                     s_in_ev, (int)param->input.usage, (int)param->input.report_id,
+                     (int)param->input.length, b0, b1, b2);
+        }
+        s_in_ev++;
+        if (param->input.usage == ESP_HID_USAGE_KEYBOARD) {
+            handle_keyboard_report(param->input.data, param->input.length);
+        }
+        break;
+    }
+
+    case ESP_HIDH_CLOSE_EVENT:
+        ESP_LOGI(TAG, "BLE keyboard disconnected, reason=%d", param->close.reason);
+        esp_coex_preference_set(ESP_COEX_PREFER_WIFI);   /* D295：键盘断开，空口还给 WiFi */
+        ESP_LOGI(TAG, "link lasted %dms", s_open_tick ? (int)((xTaskGetTickCount() - s_open_tick) * portTICK_PERIOD_MS) : -1);
+        /* 断连原因进 crumbs：串口/日志环只有几分钟窗口，断连又往往是"停手一会儿"才发生，
+           只靠 ESP_LOGI 现场就抓不到。crumbs 在 RTC 里，重启后也还在 /diag 里。 */
+        diag_crumb("bt close r=%d", (int)param->close.reason);
+        esp_hidh_dev_free(param->close.dev);
+        if (s_cur_dev == param->close.dev) s_cur_dev = NULL;
+        if (s_pending_switch) {
+            /* 正在切换到新设备：保留 CONNECTING 状态，连接信息等新目标 OPEN 后覆盖。 */
+            ESP_LOGI(TAG, "close during switch, keep CONNECTING for pending target");
+            break;
+        }
+        s_conn_name[0] = 0;
+        memset(s_conn_bda, 0, sizeof(s_conn_bda));
+        s_connect_start = 0;
+        s_state = BLE_KB_IDLE;
+        memset(s_prev_keys, 0, sizeof(s_prev_keys));
+        /* D299 断连后不再"立刻硬连"：连上就被对端断开（r=19）时，硬连会变成
+           "显示已连接→马上断开→未连接"的无限循环。改成记失败次数、交给守护任务
+           做指数退避（1/2/4/8/16/32s 上限 30s），仍然保持扫描，只节流"发起连接"。 */
+        if (!s_user_hold) {
+            s_fail_count++;
+            s_last_fail_tick = xTaskGetTickCount();
+            ESP_LOGI(TAG, "connect failed %d time(s), backoff", (int)s_fail_count);
+        }
+        /* 给一个 60s 的唤醒监听窗：键盘下次按醒时的短暂广播要能被立刻接住。 */
+        s_wake_watch_until = xTaskGetTickCount() + pdMS_TO_TICKS(WAKE_WATCH_MS);
+        break;
+
+    default:
+        break;
+    }
+}
+
+/* ── 扫描任务：结果写入缓存，不自动连接 ────────────────────────────────────── */
+
+bool ble_kb_scan_busy(void)
+{
+    return s_scan_running;
+}
+
+static void scan_once(void);
+
+/* 扫描任务常驻：每轮扫描都 xTaskCreate 6KB 栈会让内部 RAM 不断碎片化
+   （实测 largest 从 8192 掉到 4608），TLS 随后就再也开不起来。
+   改成开一次任务、用信号量触发。 */
+static SemaphoreHandle_t s_scan_req;
+
+static void scan_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        if (xSemaphoreTake(s_scan_req, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        /* D298：手动扫描是"持续扫描"——3 秒一轮扫完立刻续下一轮，直到用户选中设备
+           或退出蓝牙页。原来只扫 3 秒就停，键盘广播窗口开在那儿也常常错过，
+           用户看着列表不变，只能反复点扫描。 */
+        while (s_scan_running) {
+            scan_once();
+            if (!s_scan_loop) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(120));
+        }
+    }
+}
+
+static void scan_task_impl(void)
+{
+    static bool started;
+    if (started) {
+        return;
+    }
+    s_scan_req = xSemaphoreCreateBinary();
+    if (!s_scan_req) {
+        return;
+    }
+    if (xTaskCreateWithCaps(scan_task, "ble_scan", 6 * 1024, NULL, 3, NULL,
+                            BLE_TASK_STACK_CAPS) != pdPASS) {
+        vSemaphoreDelete(s_scan_req);
+        s_scan_req = NULL;
+        return;
+    }
+    started = true;
+}
+
+static void scan_once(void)
+{
+    size_t num = 0;
+    esp_hid_scan_result_t *results = NULL;
+
+    ESP_LOGI(TAG, "scanning BLE devices for %ds...", SCAN_SECONDS);
+    esp_hid_scan(SCAN_SECONDS, &num, &results);
+    ESP_LOGI(TAG, "scan done: %d result(s)", (int)num);
+
+    lock();
+    /* 持续扫描时做增量合并：新出现的设备追加在已有条目后面，已见过的只刷新名字/rssi，
+       不去清空列表——否则每 3 秒整屏结果被换一遍，用户刚看到的那把键盘就"消失"了。 */
+    if (!s_scan_loop) s_dev_n = 0;
+    int kb_seen = 0;
+    for (esp_hid_scan_result_t *r = results; r && s_dev_n < BLE_DEV_MAX; r = r->next) {
+        if (r->transport != ESP_HID_TRANSPORT_BLE) continue;
+        if (s_dev_n >= BLE_DEV_MAX) break;
+
+        /* 同一台设备经常被上报两次（广播包一次、扫描响包一次，名字只在后一次里），
+           原来照单全收，列表里就出现同名两条。这里按地址去重并合并信息。 */
+        int dup = -1;
+        for (int i = 0; i < s_dev_n; i++) {
+            if (bda_eq(s_devs[i].bda, r->bda)) { dup = i; break; }
+        }
+        if (dup >= 0) {
+            ble_dev_t *e = &s_devs[dup];
+            if (!e->name[0] && r->name) snprintf(e->name, sizeof(e->name), "%s", r->name);
+            if (!e->appearance && r->ble.appearance) e->appearance = r->ble.appearance;
+            if (r->ble.appearance == ESP_HID_APPEARANCE_KEYBOARD) {
+                if (!e->is_keyboard) kb_seen++;
+                e->is_keyboard = 1;
+            }
+            if (r->rssi > e->rssi) e->rssi = r->rssi;
+            continue;
+        }
+
+        ble_dev_t *d = &s_devs[s_dev_n];
+        memset(d, 0, sizeof(*d));
+        memcpy(d->bda, r->bda, sizeof(d->bda));
+        d->addr_type   = r->ble.addr_type;
+        d->appearance  = r->ble.appearance;
+        d->rssi        = r->rssi;
+        /* 已保存过的设备一律算"键盘"：名字可能被对端省略、appearance 也可能是 0，
+           但既然以前连上并保存过，就不要在过滤时把它藏掉。 */
+        d->is_keyboard = (r->ble.appearance == ESP_HID_APPEARANCE_KEYBOARD) ||
+                          name_looks_keyboard(r->name) ||
+                          (r->name && saved_find_name(r->name) >= 0) ||
+                          (saved_find(r->bda) >= 0);
+        if (r->name) {
+            snprintf(d->name, sizeof(d->name), "%s", r->name);
+        }
+        s_dev_n++;
+        s_dev_gen++;
+        if (d->is_keyboard) kb_seen++;
+    }
+
+    /* 附近若有一堆鼠标/手柄，列表会被冲满，真正要找的键盘得翻半天。
+       扫到键盘时就把明确不是键盘的（鼠标 0x03C2 / 摇杆 0x03C3 / 手柄 0x03C4）滤掉；
+       用黑名单而不是白名单——配对中的新键盘常有不带 appearance、名字也为空的广播，
+       用白名单会把"第二把还没起名的键盘"一起藏掉，这正是加键盘时最需要看到的东西。 */
+    if (kb_seen > 0 && kb_seen < s_dev_n) {
+        int w = 0;
+        for (int i = 0; i < s_dev_n; i++) {
+            uint16_t ap = s_devs[i].appearance;
+            bool not_kb = (ap == 0x03C2 || ap == 0x03C3 || ap == 0x03C4) &&
+                          !s_devs[i].is_keyboard;
+            if (!not_kb) s_devs[w++] = s_devs[i];
+        }
+        s_dev_n = w;
+    }
+    for (int i = 0; i < s_dev_n; i++) {
+        char bs[18];
+        bda_str(s_devs[i].bda, bs, sizeof(bs));
+        ESP_LOGI(TAG, "avail[%d] name='%s' bda=%s type=%d appear=0x%04x kb=%d rssi=%d",
+                 i, s_devs[i].name[0] ? s_devs[i].name : "(empty)", bs,
+                 s_devs[i].addr_type, s_devs[i].appearance,
+                 s_devs[i].is_keyboard, s_devs[i].rssi);
+    }
+    unlock();
+
+    esp_hid_scan_results_free(results);
+    /* 持续扫描期间不清这两个标志：界面靠 s_user_scan 显示"扫描中…"，
+       清掉会让按钮文字在每轮之间闪一下。 */
+    if (!s_scan_loop) {
+        s_scan_running = false;
+        s_user_scan = false;
+    }
+
+    /* 手动连接目标优先：用户在"已保存"里点了某一行，但那条记录的地址是上次绑定时
+       的旧地址，键盘轮换地址后直连只会白等 8 秒超时。这里按地址或名字在本次扫描
+       结果里认回同一台设备，用实时地址去连。 */
+    if (s_tgt_wait_scan) {
+        s_tgt_wait_scan = false;
+        ble_dev_t d;
+        bool found = false;
+        lock();
+        for (int i = 0; i < s_dev_n && !found; i++) {
+            bool bda = bda_eq(s_devs[i].bda, s_tgt_bda);
+            bool nm  = s_tgt_name[0] && s_devs[i].name[0] &&
+                       strcmp(s_devs[i].name, s_tgt_name) == 0;
+            if (bda || nm) { d = s_devs[i]; found = true; }
+        }
+        unlock();
+
+        if (found) {
+            memcpy(s_pend_bda, d.bda, 6);
+            s_pend_addr_type   = d.addr_type;
+            s_pend_appearance  = d.appearance;
+            snprintf(s_pend_name, sizeof(s_pend_name), "%s", d.name);
+            ESP_LOGI(TAG, "manual target found in scan: %s", d.name[0] ? d.name : "(unnamed)");
+            if (s_cur_dev != NULL) {
+                /* 已经连着别的键盘：先断开，等协议栈回收后再开新目标（走 switch 路径）。 */
+                ESP_LOGI(TAG, "switch: close current dev before manual connect");
+                s_pending_switch = true;
+                mark_connecting();
+                esp_hidh_dev_close(s_cur_dev);
+                if (xTaskCreateWithCaps(switch_task, "ble_switch", 4096, NULL, 3, NULL,
+                                        BLE_TASK_STACK_CAPS) != pdPASS) {
+                    s_pending_switch = false;
+                    s_state = BLE_KB_IDLE;
+                }
+            } else {
+                mark_connecting();
+                do_open(d.bda, d.addr_type, "manual");
+            }
+        } else {
+            ESP_LOGW(TAG, "manual target '%s' not found in scan", s_tgt_name);
+            feedback_notify(FB_ERR);
+            s_state = BLE_KB_DONE;
+        }
+        return;
+    }
+
+    /* 开机自动模式：在扫描结果里按地址或名字匹配一台已保存设备并自动连接。
+     * （键盘多用 RANDOM/RPA 地址且会轮换，直连旧地址可能不可达，故先扫描取当前地址。） */
+    if (s_auto_pending && !s_user_scan && !s_user_hold) {
+        s_auto_pending = false;
+        ble_dev_t d;
+        bool found = false;
+        lock();
+        for (int i = 0; i < s_dev_n && !found; i++) {
+            for (int j = 0; j < s_saved_n; j++) {
+                bool bda = bda_eq(s_devs[i].bda, s_saved[j].bda);
+                bool nm  = s_saved[j].name[0] &&
+                           strcmp(s_devs[i].name, s_saved[j].name) == 0;
+                if (bda || nm) { d = s_devs[i]; found = true; break; }
+            }
+        }
+        unlock();
+
+        if (found) {
+            memcpy(s_pend_bda, d.bda, 6);
+            s_pend_addr_type   = d.addr_type;
+            s_pend_appearance  = d.appearance;
+            snprintf(s_pend_name, sizeof(s_pend_name), "%s", d.name);
+            ESP_LOGI(TAG, "auto-connect matched saved: %s", d.name[0] ? d.name : "(unnamed)");
+            mark_connecting();
+            do_open(d.bda, d.addr_type, "auto");
+        } else {
+            ESP_LOGI(TAG, "auto-reconnect: saved device not found in scan");
+            lock();
+            ESP_LOGI(TAG, "--- saved list (%d) ---", s_saved_n);
+            for (int j = 0; j < s_saved_n; j++) saved_log_one(j, &s_saved[j]);
+            ESP_LOGI(TAG, "--- scanned HID list (%d) ---", s_dev_n);
+            for (int i = 0; i < s_dev_n; i++) {
+                char bs[18];
+                bda_str(s_devs[i].bda, bs, sizeof(bs));
+                ESP_LOGI(TAG, "avail[%d] name='%s' bda=%s type=%d appear=0x%04x kb=%d rssi=%d",
+                         i, s_devs[i].name[0] ? s_devs[i].name : "(empty)", bs,
+                         s_devs[i].addr_type, s_devs[i].appearance,
+                         s_devs[i].is_keyboard, s_devs[i].rssi);
+            }
+            unlock();
+            s_state = BLE_KB_DONE;
+        }
+    } else {
+        /* 手动扫描一轮 / 用户挂起期间：不清 auto_pending 也不连，交给下一次守护或用户点选。 */
+        if (!s_user_scan && !s_user_hold) s_auto_pending = false;
+        s_state = BLE_KB_DONE;
+    }
+}
+
+/* ── 自动回连守护：未连接且有已保存设备时周期性扫描匹配并自动连接；连上即停 ── */
+
+#define RECONNECT_INTERVAL_MS  4000
+#define FIRST_SCAN_DELAY_MS    600
+/* 守护任务的等待：平时按毫秒睡，一旦广播旁路踢了信号就立刻醒来去连（不再干等 4s）。 */
+#define GUARD_WAIT(ms) do { \
+        if (s_wake_sem) xSemaphoreTake(s_wake_sem, pdMS_TO_TICKS(ms)); \
+        else vTaskDelay(pdMS_TO_TICKS(ms)); \
+    } while (0)
+
+/* D300：广播旁路钩子（由 esp_hid_gap.c 对"每一条"广播回调，包括被 HID 过滤器丢掉的
+   定向广播）。这里只做"认人 + 记下来 + 踢醒守护"，绝不在此上下文里发连接请求。 */
+void ble_kb_on_adv(const uint8_t *bda, uint8_t addr_type, uint16_t appearance,
+                   const char *name, int8_t rssi)
+{
+    (void)appearance;
+    (void)rssi;
+    if (bda == NULL) return;
+    if (s_state == BLE_KB_CONNECTED || s_state == BLE_KB_CONNECTING) return;
+    if (s_user_scan || s_user_hold || s_scan_loop) return;   /* 用户在手动挑设备，别抢 */
+
+    int hit = -1;
+    lock();
+    for (int i = 0; i < s_saved_n; i++) {
+        if (bda_eq(s_saved[i].bda, bda)) { hit = i; break; }
+        if (name && name[0] && s_saved[i].name[0] &&
+            strcmp(s_saved[i].name, name) == 0) { hit = i; break; }
+    }
+    if (hit >= 0) {
+        /* RPA 会轮换：把实时地址写回内存记录，直连就用这个新地址
+           （不在这里落 NVS，避免每次唤醒都写一次 flash；连上后会 persist）。 */
+        if (!bda_eq(s_saved[hit].bda, bda)) {
+            memcpy(s_saved[hit].bda, bda, 6);
+            s_saved[hit].addr_type = addr_type;
+        }
+        s_wake_hint_idx  = hit;
+        s_wake_hint_tick = xTaskGetTickCount();
+    }
+    unlock();
+
+    if (hit >= 0 && s_wake_sem) xSemaphoreGive(s_wake_sem);
+}
+
+static void reconnect_guard_task(void *arg)
+{
+    vTaskDelay(pdMS_TO_TICKS(FIRST_SCAN_DELAY_MS));   // 等 controller / bluedroid 就绪，首次扫描提前
+
+    int idle_rounds = 0;                              /* 连续空扫轮数，用来做退避 */
+    for (;;) {
+        lock();
+        int saved_n = s_saved_n;
+        ble_kb_state_t st = s_state;
+        bool scanning = s_scan_running;
+        bool dev = (s_cur_dev != NULL);
+
+        // CONNECTING 超时兜底：对端不可达导致 OPEN/CLOSE 回调迟迟不来，复位空闲交由下一轮重扫。
+        if (st == BLE_KB_CONNECTING && s_connect_start != 0) {
+            TickType_t elapsed = xTaskGetTickCount() - s_connect_start;
+            if (elapsed >= pdMS_TO_TICKS(CONNECT_TIMEOUT_MS)) {
+                ESP_LOGW(TAG, "connecting timeout %dms, reset to idle", CONNECT_TIMEOUT_MS);
+                log_internal_heap("timeout");
+                if (s_cur_dev) {
+                    esp_hidh_dev_close(s_cur_dev);
+                    s_cur_dev = NULL;
+                }
+                s_connect_start = 0;
+                s_state = BLE_KB_IDLE;
+                st = BLE_KB_IDLE;
+            }
+        }
+        unlock();
+
+        // 无已配对设备：不主动扫描，稍后再查；首次手动配对入库后也能被本守护接管。
+        if (saved_n == 0) {
+            GUARD_WAIT(RECONNECT_INTERVAL_MS);
+            continue;
+        }
+
+        bool busy = scanning || dev ||
+                    st == BLE_KB_SCANNING ||
+                    st == BLE_KB_CONNECTING ||
+                    st == BLE_KB_CONNECTED;
+        if (busy) {
+            if (st == BLE_KB_CONNECTED) idle_rounds = 0;   /* 连上了，下次断开重新从密扫开始 */
+            GUARD_WAIT(RECONNECT_INTERVAL_MS);
+            continue;
+        }
+
+        /* D296：用户正在手动扫描/挑设备，不许后台把设备抢走（否则列表里永远看不到它）。 */
+        if (s_user_hold) {
+            if ((int32_t)(xTaskGetTickCount() - s_user_hold_tick) >= pdMS_TO_TICKS(USER_HOLD_MAX_MS)) {
+                s_user_hold = false;
+                ESP_LOGI(TAG, "user hold expired");
+            } else {
+                vTaskDelay(pdMS_TO_TICKS(500));
+                continue;
+            }
+        }
+
+        // 空闲且未连接：触发一次自动扫描，匹配到已保存设备即连接（scan_task 内处理）
+        /* 联网取数期间不要占射频：BLE 扫描 4s + 等 4s = 一半时隙在扫描，
+           WiFi/TLS 握手抢不到空口，表现就是天气/塔罗「时好时坏」。 */
+        if (weather_busy() || llm_busy()) {
+            GUARD_WAIT(1000);
+            continue;
+        }
+
+        /* D299 失败退避：连上就被对端断开时（r=19/r=8），每次重连间隔按
+           1/2/4/8/16/32s 翻倍、上限 30s。扫描可以一直做，但"发起连接"必须节流，
+           否则界面会在"已连接 ↔ 未连接"之间无限跳。 */
+        if (s_fail_count > 0 && s_last_fail_tick != 0) {
+            int sh = s_fail_count - 1;
+            if (sh > 5) sh = 5;
+            uint32_t wait_ms = 1000u << sh;
+            if (wait_ms > 30000u) wait_ms = 30000u;
+            if ((int32_t)(xTaskGetTickCount() - s_last_fail_tick) < (int32_t)pdMS_TO_TICKS(wait_ms)) {
+                GUARD_WAIT(300);
+                continue;
+            }
+        }
+
+        /* D300：已配对设备刚在广播里露过面（含被 HID 过滤器丢掉的定向广播）→ 立刻直连。
+           这条路径不经过扫描列表，所以"扫描列表里没有"也能连上。 */
+        TickType_t hint_t = s_wake_hint_tick;
+        if (hint_t != 0 &&
+            (int32_t)(xTaskGetTickCount() - hint_t) < (int32_t)pdMS_TO_TICKS(WAKE_HINT_TTL_MS)) {
+            int idx = s_wake_hint_idx;
+            ble_dev_t d;
+            bool ok = false;
+            lock();
+            if (idx >= 0 && idx < s_saved_n) { d = s_saved[idx]; ok = true; }
+            s_wake_hint_tick = 0;
+            s_wake_hint_idx  = -1;
+            unlock();
+            if (ok) {
+                memcpy(s_pend_bda, d.bda, 6);
+                s_pend_addr_type  = d.addr_type;
+                s_pend_appearance = d.appearance;
+                snprintf(s_pend_name, sizeof(s_pend_name), "%s", d.name);
+                ESP_LOGI(TAG, "wake adv matched saved[%d] '%s' -> direct connect", idx,
+                         d.name[0] ? d.name : "(unnamed)");
+                diag_crumb("bt wake adv");
+                log_internal_heap("wake open");
+                open_pending_target("wake");
+                GUARD_WAIT(RECONNECT_INTERVAL_MS);
+                continue;
+            }
+        }
+        s_auto_pending = true;
+        log_internal_heap("guard scan");
+        ESP_LOGI(TAG, "guard: auto-scan for saved device (round %d)...", idle_rounds + 1);
+        ble_kb_scan_start();
+        /* D269：退避别那么快变懒。绑定键盘只在被按醒的那几秒里发定向广播（几十毫秒
+           一个包、只持续几秒），守护任务要是正好在 30 秒的间隔里睡觉，用户按了键也得
+           干等半分钟——这就是"重连特别久"。改成前 24 轮（约 3 分钟）一直按 4s 间隔密扫，
+           之后才 8s→12s，且最松只到 12s：宁可多扫几轮，也别让人等 30 秒。 */
+        idle_rounds++;
+        uint32_t gap = RECONNECT_INTERVAL_MS;
+        if (idle_rounds > 24) gap = 8000;
+        if (idle_rounds > 60) gap = 12000;
+        /* 唤醒监听窗内扫完直接续下一轮，把 25% 的空档补满。 */
+        if (s_wake_watch_until != 0 &&
+            (int32_t)(s_wake_watch_until - xTaskGetTickCount()) > 0) {
+            gap = 200;
+        }
+        GUARD_WAIT(gap);
+    }
+}
+
+/* ── 对外接口 ────────────────────────────────────────────────────────────── */
+
+esp_err_t ble_kb_start(QueueHandle_t queue)
+{
+    if (!queue) return ESP_ERR_INVALID_ARG;
+    s_queue = queue;
+
+    s_mutex = xSemaphoreCreateMutex();
+
+    saved_load();
+
+    ESP_ERROR_CHECK(esp_hid_gap_init(HIDH_BLE_MODE));
+    ESP_ERROR_CHECK(esp_ble_gattc_register_callback(esp_hidh_gattc_event_handler));
+
+    const esp_hidh_config_t config = {
+        .callback = hidh_callback,
+        .event_stack_size = 4096,
+        .callback_arg = NULL,
+    };
+    ESP_ERROR_CHECK(esp_hidh_init(&config));
+
+    // 守护任务始终启动：无保存设备时空转等待，首次手动配对入库后即可被接管自动回连。
+    log_internal_heap("guard create");
+    /* D300：广播旁路用来踢醒守护任务的信号量（必须早于 guard 创建）。 */
+    if (s_wake_sem == NULL) s_wake_sem = xSemaphoreCreateBinary();
+    if (xTaskCreateWithCaps(reconnect_guard_task, "ble_guard", 3072, NULL, 3, NULL, BLE_TASK_STACK_CAPS) != pdPASS) {
+        log_internal_heap("guard create fail");
+        ESP_LOGW(TAG, "reconnect guard task create failed");
+    }
+    if (s_saved_n > 0) {
+        ESP_LOGI(TAG, "BLE HID host started, auto-reconnect %d saved device(s)", s_saved_n);
+    } else {
+        ESP_LOGI(TAG, "BLE HID host started (manual scan/connect)");
+    }
+    return ESP_OK;
+}
+
+void ble_kb_scan_request(void)
+{
+    /* D296：用户手动点「扫描」= 我要自己挑设备。这一轮不许自动连，
+       也不许后台守护再偷偷扫/连——否则键盘刚广播就被守护抢走，
+       列表里永远看不到它，看起来就是"扫不出来、又自己连上了"反复横跳。 */
+    s_user_scan  = true;
+    s_user_hold  = true;
+    s_scan_loop  = true;      /* 一直扫，直到选中设备或退出页面 */
+    s_user_hold_tick = xTaskGetTickCount();
+    if (s_scan_running) {      /* 已经在扫：直接切进持续模式，不用重启扫描任务 */
+        ESP_LOGI(TAG, "scan already running, switch to continuous");
+        return;
+    }
+    ble_kb_scan_start();
+}
+
+void ble_kb_user_release(void)
+{
+    s_scan_loop = false;
+    s_user_scan = false;
+    if (s_user_hold) {
+        s_user_hold = false;
+        ESP_LOGI(TAG, "user hold released");
+    }
+}
+
+bool ble_kb_user_scanning(void)
+{
+    return s_user_scan;
+}
+
+uint32_t ble_kb_dev_gen(void)
+{
+    return s_dev_gen;
+}
+
+void ble_kb_scan_start(void)
+{
+    if (s_scan_running) {
+        ESP_LOGI(TAG, "scan already running");
+        return;
+    }
+    s_scan_running = true;
+    s_state = BLE_KB_SCANNING;
+    log_internal_heap("scan create");
+    scan_task_impl();
+    if (!s_scan_req) {
+        s_scan_running = false;
+        s_state = BLE_KB_IDLE;
+        log_internal_heap("scan create fail");
+        ESP_LOGE(TAG, "scan task create failed");
+        return;
+    }
+    xSemaphoreGive(s_scan_req);
+}
+
+int ble_kb_dev_count(void)
+{
+    int n;
+    lock();
+    n = s_dev_n;
+    unlock();
+    return n;
+}
+
+bool ble_kb_dev_copy(int idx, ble_dev_t *out)
+{
+    if (!out) return false;
+    bool ok = false;
+    lock();
+    if (idx >= 0 && idx < s_dev_n) {
+        *out = s_devs[idx];
+        ok = true;
+    }
+    unlock();
+    return ok;
+}
+
+esp_err_t ble_kb_connect(int idx)
+{
+    ble_dev_t d;
+    s_user_hold = false;   /* 用户已选定设备：恢复后台回连 */
+    s_scan_loop  = false;  /* 停止持续扫描，把射频让给连接 */
+    s_user_scan  = false;
+    s_fail_count = 0;      /* 用户手动发起：不受退避限制 */
+    lock();
+    if (idx < 0 || idx >= s_dev_n) { unlock(); return ESP_ERR_INVALID_ARG; }
+    d = s_devs[idx];
+    unlock();
+
+    memcpy(s_pend_bda, d.bda, 6);
+    s_pend_addr_type  = d.addr_type;
+    s_pend_appearance = d.appearance;
+    snprintf(s_pend_name, sizeof(s_pend_name), "%s", d.name);
+
+    ESP_LOGI(TAG, "connecting: %s (appearance 0x%04x, rssi %d)",
+             d.name[0] ? d.name : "(unnamed)", d.appearance, d.rssi);
+    return open_pending_target("manual");
+}
+
+/* ── 已保存设备对外接口 ────────────────────────────────────────────────────── */
+
+int ble_kb_saved_count(void)
+{
+    int n;
+    lock();
+    n = s_saved_n;
+    unlock();
+    return n;
+}
+
+bool ble_kb_saved_copy(int idx, ble_dev_t *out)
+{
+    if (!out) return false;
+    bool ok = false;
+    lock();
+    if (idx >= 0 && idx < s_saved_n) {
+        *out = s_saved[idx];
+        ok = true;
+    }
+    unlock();
+    return ok;
+}
+
+esp_err_t ble_kb_connect_saved(int idx)
+{
+    ble_dev_t d;
+    bool live = false;
+    s_user_hold = false;   /* 用户已选定设备：恢复后台回连 */
+    s_scan_loop  = false;  /* 停止持续扫描，把射频让给连接 */
+    s_user_scan  = false;
+    s_fail_count = 0;      /* 用户手动发起：不受退避限制 */
+    lock();
+    if (idx < 0 || idx >= s_saved_n) { unlock(); return ESP_ERR_INVALID_ARG; }
+    d = s_saved[idx];
+
+    /* 先在本轮扫描缓存里找同一台设备的实时记录（同址，或同名但地址换了）。
+       找到就用实时地址/类型，找不到才退回去扫一轮。 */
+    if (s_state != BLE_KB_SCANNING && !s_scan_running) {
+        for (int i = 0; i < s_dev_n; i++) {
+            bool bda = bda_eq(s_devs[i].bda, d.bda);
+            bool nm  = d.name[0] && s_devs[i].name[0] &&
+                       strcmp(s_devs[i].name, d.name) == 0;
+            if (bda || nm) { d = s_devs[i]; live = true; break; }
+        }
+    }
+    unlock();
+
+    memcpy(s_pend_bda, d.bda, 6);
+    s_pend_addr_type  = d.addr_type;
+    s_pend_appearance = d.appearance;
+    snprintf(s_pend_name, sizeof(s_pend_name), "%s", d.name);
+
+    if (live) {
+        ESP_LOGI(TAG, "connecting saved: %s (live addr)", d.name[0] ? d.name : "(unnamed)");
+        return open_pending_target("saved");
+    }
+
+    /* 缓存里没有它的实时地址：记下目标，先扫一轮，扫到再连。 */
+    memcpy(s_tgt_bda, d.bda, 6);
+    s_tgt_addr_type  = d.addr_type;
+    s_tgt_appearance = d.appearance;
+    snprintf(s_tgt_name, sizeof(s_tgt_name), "%s", d.name);
+    s_tgt_wait_scan = true;
+    ESP_LOGI(TAG, "saved target '%s' not in scan cache, scanning first",
+             d.name[0] ? d.name : "(unnamed)");
+    ble_kb_scan_start();
+    return ESP_OK;
+}
+
+esp_err_t ble_kb_saved_remove(int idx)
+{
+    lock();
+    if (idx < 0 || idx >= s_saved_n) { unlock(); return ESP_ERR_INVALID_ARG; }
+
+    // 若正是当前连接设备，先断开（CLOSE 回调会清句柄/状态）。
+    if (s_cur_dev && bda_eq(s_saved[idx].bda, s_conn_bda)) {
+        ESP_LOGI(TAG, "removing connected device, closing...");
+        esp_hidh_dev_close(s_cur_dev);
+    }
+
+    esp_bd_addr_t rb;
+    memcpy(rb, s_saved[idx].bda, 6);
+    for (int i = idx; i < s_saved_n - 1; i++)
+        s_saved[i] = s_saved[i + 1];
+    s_saved_n--;
+    unlock();
+
+    /* D293：删除一条蓝牙记录时连配对键一起清。原来只删列表项、留着 Bluedroid 里的
+       绑定，键盘换了随机地址（RPA）或对端删过配对之后，旧密钥就成了死结：
+       连得上但立刻 reason=8 掉线、且键盘不再广播，只能靠重配对破解。 */
+    int brc = esp_ble_remove_bond_device(rb);
+    ESP_LOGI(TAG, "bond remove rc=%d", brc);
+    {
+        ESP_LOGI(TAG, "bonds left: %d", esp_ble_get_bond_device_num());
+    }
+    saved_persist_later();
+    ESP_LOGI(TAG, "saved device removed, %d left", s_saved_n);
+    return ESP_OK;
+}
+
+bool ble_kb_saved_is_connected(int idx)
+{
+    bool on = false;
+    lock();
+    if (idx >= 0 && idx < s_saved_n && s_state == BLE_KB_CONNECTED)
+        on = bda_eq(s_saved[idx].bda, s_conn_bda);
+    unlock();
+    return on;
+}
+
+ble_kb_state_t ble_kb_state(void)
+{
+    return s_state;
+}
+
+const char *ble_kb_conn_name(void)
+{
+    return s_conn_name;
+}
